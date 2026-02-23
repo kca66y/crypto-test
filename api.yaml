@@ -1,0 +1,295 @@
+openapi: 3.0.3
+info:
+  title: Crypto Balance API
+  version: 1.0.0
+  description: >
+    Developed by Aleksandr Bobrov.
+    Minimal crypto balance accounting API.
+    Balance is computed from transactions (credits/debits) with statuses pending/posted/void.
+
+servers:
+  - url: http://localhost:8005
+    description: Local
+
+tags:
+  - name: Accounts
+  - name: Transactions
+
+paths:
+  /api/crypto/accounts/{userId}/{currency}/balance:
+    get:
+      tags: [Accounts]
+      summary: Get account balance snapshot
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: integer, example: 1 }
+        - name: currency
+          in: path
+          required: true
+          schema: { type: string, example: BTC }
+      responses:
+        "200":
+          description: Balance snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BalanceResponse"
+
+  /api/crypto/transactions/deposit-webhook:
+    post:
+      tags: [Transactions]
+      summary: Deposit webhook (pending -> posted by confirmations)
+      description: >
+        Idempotent by ref=deposit:<tx_hash> (unique per account).
+        If confirmations are below required threshold, transaction is pending.
+        When confirmations reach threshold, pending becomes posted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DepositWebhookRequest"
+      responses:
+        "200":
+          description: Deposit accepted/updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DepositWebhookResponse"
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/crypto/transactions/withdraw:
+    post:
+      tags: [Transactions]
+      summary: Create withdrawal hold (pending debit)
+      description: >
+        Creates a pending debit transaction (HOLD) if available balance is sufficient.
+        Idempotent by request header Idempotency-Key (unique per account).
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            example: w-123
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WithdrawHoldRequest"
+      responses:
+        "200":
+          description: Hold created or returned from idempotency cache
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WithdrawHoldResponse"
+        "422":
+          description: Validation or business error (e.g. insufficient funds)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                missing_idempotency:
+                  summary: Missing Idempotency-Key
+                  value: { ok: false, error: "Missing Idempotency-Key" }
+                insufficient_funds:
+                  summary: Insufficient funds
+                  value: { ok: false, error: "Insufficient funds" }
+        "503":
+          description: Service unavailable (unexpected error)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example: { ok: false, error: "Service unavailable" }
+
+  /api/crypto/transactions/{ref}/finalize:
+    post:
+      tags: [Transactions]
+      summary: Finalize withdrawal hold (pending -> posted | void)
+      description: >
+        Finalizes an existing withdrawal hold transaction found by ref and account.
+        If already finalized (not pending), the request is idempotent and returns ok.
+      parameters:
+        - name: ref
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "withdrawal:9f3a8c1e2d4b6a7c"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FinalizeWithdrawRequest"
+      responses:
+        "200":
+          description: Finalized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FinalizeWithdrawResponse"
+        "404":
+          description: Transaction not found (ref mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example: { ok: false, error: "Not found" }
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  schemas:
+    BalanceResponse:
+      type: object
+      required: [ok, currency, posted, reserved, available]
+      properties:
+        ok:
+          type: boolean
+          example: true
+        currency:
+          type: string
+          example: BTC
+        posted:
+          type: integer
+          description: Posted credits - posted debits
+          example: 1000
+        reserved:
+          type: integer
+          description: Sum of pending debits (holds)
+          example: 400
+        available:
+          type: integer
+          description: posted - reserved
+          example: 600
+
+    DepositWebhookRequest:
+      type: object
+      required: [user_id, currency, tx_hash, amount, confirmations]
+      properties:
+        user_id:
+          type: integer
+          example: 1
+        currency:
+          type: string
+          example: BTC
+        tx_hash:
+          type: string
+          maxLength: 128
+          example: "tx_aaa"
+        amount:
+          type: integer
+          minimum: 1
+          description: Amount in minimal units (int)
+          example: 1000
+        confirmations:
+          type: integer
+          minimum: 0
+          example: 3
+
+    DepositWebhookResponse:
+      type: object
+      required: [ok, ref, status]
+      properties:
+        ok:
+          type: boolean
+          example: true
+        ref:
+          type: string
+          example: "deposit:tx_aaa"
+        status:
+          type: string
+          enum: [pending, posted]
+          example: posted
+
+    WithdrawHoldRequest:
+      type: object
+      required: [user_id, currency, amount]
+      properties:
+        user_id:
+          type: integer
+          example: 1
+        currency:
+          type: string
+          example: BTC
+        amount:
+          type: integer
+          minimum: 1
+          description: Amount in minimal units (int)
+          example: 400
+
+    WithdrawHoldResponse:
+      type: object
+      required: [ok, ref, status, transaction_id]
+      properties:
+        ok:
+          type: boolean
+          example: true
+        ref:
+          type: string
+          example: "withdrawal:9f3a8c1e2d4b6a7c"
+        status:
+          type: string
+          enum: [pending, posted, void]
+          example: pending
+        transaction_id:
+          type: string
+          description: UUIDv7 (string)
+          example: "018f1c2a-8b3e-7c91-b123-1c3d5e7f9a01"
+
+    FinalizeWithdrawRequest:
+      type: object
+      required: [user_id, currency, result]
+      properties:
+        user_id:
+          type: integer
+          example: 1
+        currency:
+          type: string
+          example: BTC
+        result:
+          type: string
+          enum: [posted, void]
+          example: posted
+
+    FinalizeWithdrawResponse:
+      type: object
+      required: [ok, ref, result]
+      properties:
+        ok:
+          type: boolean
+          example: true
+        ref:
+          type: string
+          example: "withdrawal:9f3a8c1e2d4b6a7c"
+        result:
+          type: string
+          enum: [posted, void]
+          example: posted
+
+    ErrorResponse:
+      type: object
+      required: [ok, error]
+      properties:
+        ok:
+          type: boolean
+          example: false
+        error:
+          type: string
+          example: "Validation error"
